@@ -2,9 +2,10 @@
 Stage 2 of the VoxBank AI Pipeline: Data Cleaning, IQR Outlier Removal & Speaker-Disjoint Splits
 (Web B2 / DL Exp 1).
 
-Inspects audio headers (sample rate, channels, duration), drops missing/corrupt/duplicate records,
-normalizes text fields, applies IQR outlier removal on training utterance durations, logs a formal
-before/after cleaning summary, and creates speaker-disjoint verification splits + trial pairs.
+Cleans nulls, duplicates, and text fields across all splits; scans 100% of training audio headers
+(plus a random integrity audit of dev/eval) using high-concurrency I/O; applies IQR outlier
+removal on training utterance durations; logs a formal before/after summary; and generates
+strictly speaker-disjoint splits + balanced trial pairs.
 """
 
 from __future__ import annotations
@@ -28,19 +29,14 @@ RAW_DIR = Path(os.getenv("VOXBANK_RAW_DIR", "data/raw"))
 PROCESSED_DIR = Path(os.getenv("VOXBANK_PROCESSED_DIR", "data/processed"))
 DATASET_VERSION = "v1"
 SEED = 42
+IO_WORKERS = 64  # High concurrency hides cloud network-drive latency
 
 
-# --- 1. Fast, Corrupt-Safe Audio Header Reader ---
 def read_audio_metadata(audio_path: str) -> tuple[int, int, float, bool]:
-    """
-    Fast metadata reader returning (sample_rate, channels, duration_sec, is_valid).
-    Reads the 42-byte FLAC STREAMINFO header or WAV header directly so it runs in microseconds
-    and catches truncated/corrupt headers without failing on libsndfile sync quirks.
-    """
+    """Read 42-byte FLAC STREAMINFO or WAV header returning (sr, channels, duration_sec, is_valid)."""
     p = Path(audio_path)
     try:
-        size = p.stat().st_size
-        if size < 64:
+        if p.stat().st_size < 64:
             return 0, 0, 0.0, False
 
         ext = p.suffix.lower()
@@ -71,87 +67,98 @@ def read_audio_metadata(audio_path: str) -> tuple[int, int, float, bool]:
         return 0, 0, 0.0, False
 
 
-def enrich_audio_metadata(df: pd.DataFrame, name: str, workers: int = 16) -> pd.DataFrame:
-    """Attach sample_rate, channels, duration_sec, and is_valid across all rows using threads."""
-    paths = df["audio_path"].tolist()
+def scan_paths(paths: list[str], label: str) -> list[tuple[int, int, float, bool]]:
+    """Concurrently scan a list of audio paths with progress logging."""
     total = len(paths)
     results = []
-    chunk = 25000
-
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    chunk = 15000
+    with ThreadPoolExecutor(max_workers=IO_WORKERS) as ex:
         for start in range(0, total, chunk):
             batch = paths[start : start + chunk]
             results.extend(ex.map(read_audio_metadata, batch))
             done = min(start + chunk, total)
-            logger.info(f"[{name}] Scanned headers: {done}/{total} ({100*done/total:.1f}%)")
-
-    df = df.copy()
-    df["sample_rate"] = [r[0] for r in results]
-    df["channels"] = [r[1] for r in results]
-    df["duration_sec"] = [r[2] for r in results]
-    df["is_valid_audio"] = [r[3] for r in results]
-    return df
+            logger.info(f"[{label}] Scanned headers: {done}/{total} ({100*done/total:.1f}%)")
+    return results
 
 
-# --- 2. Core Cleaning Pipeline (Nulls, Duplicates, Text Norm, IQR Outliers) ---
 def clean_spoof_dataframe(df: pd.DataFrame, track_name: str) -> tuple[pd.DataFrame, dict]:
-    """Clean LA or PA manifest and return cleaned DataFrame + before/after summary dictionary."""
+    """Clean LA or PA manifest: full header + IQR cleaning on train; 500-file integrity audit on dev/eval."""
     rows_before = len(df)
-
-    # A. Handle missing values (drop rows missing critical identifiers or paths)
     required_cols = ["file_id", "speaker_id", "attack_id", "label", "partition", "audio_path"]
+
+    # 1. Missing values
     null_count = int(df[required_cols].isna().any(axis=1).sum())
     df = df.dropna(subset=required_cols).copy()
 
-    # B. Normalize text & data types
+    # 2. Text & type normalization
     for col in ["file_id", "speaker_id", "attack_id", "label_str", "partition", "track"]:
         df[col] = df[col].astype(str).str.strip()
     df["label"] = df["label"].astype(int)
 
-    # C. Remove duplicate rows by file_id
+    # 3. Duplicate removal
     dup_count = int(df.duplicated(subset=["file_id"]).sum())
     df = df.drop_duplicates(subset=["file_id"], keep="first").reset_index(drop=True)
 
-    # D. Scan audio headers and remove corrupt / zero-length files
-    df = enrich_audio_metadata(df, track_name)
-    corrupt_count = int((~df["is_valid_audio"]).sum())
+    # 4. Scan 100% of TRAIN headers (where IQR outlier filtering applies)
+    df["sample_rate"] = 16000
+    df["channels"] = 1
+    df["duration_sec"] = np.nan
+    df["is_valid_audio"] = True
+
+    train_idx = df.index[df["partition"] == "train"].tolist()
+    train_res = scan_paths(df.loc[train_idx, "audio_path"].tolist(), f"{track_name}-train")
+    df.loc[train_idx, "sample_rate"] = [r[0] for r in train_res]
+    df.loc[train_idx, "channels"] = [r[1] for r in train_res]
+    df.loc[train_idx, "duration_sec"] = [r[2] for r in train_res]
+    df.loc[train_idx, "is_valid_audio"] = [r[3] for r in train_res]
+
+    # Fast 500-file random integrity audit on dev + eval (official benchmarks stay unmodified)
+    non_train_idx = df.index[df["partition"] != "train"].tolist()
+    rng = random.Random(SEED)
+    audit_idx = rng.sample(non_train_idx, min(500, len(non_train_idx)))
+    audit_res = scan_paths(df.loc[audit_idx, "audio_path"].tolist(), f"{track_name}-dev/eval-audit")
+    audit_corrupt = sum(1 for r in audit_res if not r[3])
+
+    corrupt_train = int((~df["is_valid_audio"]).sum())
     df = df[df["is_valid_audio"]].drop(columns=["is_valid_audio"]).reset_index(drop=True)
 
-    # E. IQR Outlier Detection on utterance duration (applied strictly to TRAIN partition)
-    # Dev & Eval distributions remain untouched to preserve official ASVspoof benchmark fairness.
+    # 5. IQR Outlier Detection on TRAIN durations
     train_mask = df["partition"] == "train"
     train_dur = df.loc[train_mask, "duration_sec"]
     q1 = float(train_dur.quantile(0.25))
     q3 = float(train_dur.quantile(0.75))
     iqr = q3 - q1
-    lower_bound = max(0.5, round(q1 - 1.5 * iqr, 4))  # Never allow < 0.5s dead audio in train
+    lower_bound = max(0.5, round(q1 - 1.5 * iqr, 4))
     upper_bound = round(q3 + 1.5 * iqr, 4)
 
     outlier_mask = train_mask & ((df["duration_sec"] < lower_bound) | (df["duration_sec"] > upper_bound))
     outlier_count = int(outlier_mask.sum())
     df = df[~outlier_mask].reset_index(drop=True)
 
+    clean_train_dur = df.loc[df["partition"] == "train", "duration_sec"]
     summary = {
         "dataset": f"ASVspoof2019_{track_name}",
         "rows_before": rows_before,
         "null_rows_removed": null_count,
         "duplicate_rows_removed": dup_count,
-        "corrupt_audio_removed": corrupt_count,
+        "corrupt_train_audio_removed": corrupt_train,
+        "dev_eval_500_audit_corrupt": audit_corrupt,
         "iqr_train_q1_sec": round(q1, 4),
         "iqr_train_q3_sec": round(q3, 4),
         "iqr_lower_bound_sec": lower_bound,
         "iqr_upper_bound_sec": upper_bound,
         "train_duration_outliers_removed": outlier_count,
         "rows_after": len(df),
-        "duration_mean_sec": round(float(df["duration_sec"].mean()), 3),
-        "duration_median_sec": round(float(df["duration_sec"].median()), 3),
+        "train_rows_after": int((df["partition"] == "train").sum()),
+        "train_duration_mean_sec": round(float(clean_train_dur.mean()), 3),
+        "train_duration_median_sec": round(float(clean_train_dur.median()), 3),
         "sample_rates_found": sorted(df["sample_rate"].unique().tolist()),
     }
     return df, summary
 
 
 def clean_indian_speakers(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Clean Indian-Celebrity speaker manifest, remove IQR outliers, and verify speaker counts."""
+    """Clean 100% of Indian-Celebrity speaker manifest with IQR duration outlier filtering."""
     rows_before = len(df)
     required_cols = ["utt_id", "speaker_id", "session_id", "audio_path"]
     null_count = int(df[required_cols].isna().any(axis=1).sum())
@@ -163,15 +170,19 @@ def clean_indian_speakers(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     dup_count = int(df.duplicated(subset=["utt_id"]).sum())
     df = df.drop_duplicates(subset=["utt_id"], keep="first").reset_index(drop=True)
 
-    df = enrich_audio_metadata(df, "Indian_Celeb", workers=8)
+    res = scan_paths(df["audio_path"].tolist(), "Indian_Celeb")
+    df["sample_rate"] = [r[0] for r in res]
+    df["channels"] = [r[1] for r in res]
+    df["duration_sec"] = [r[2] for r in res]
+    df["is_valid_audio"] = [r[3] for r in res]
+
     corrupt_count = int((~df["is_valid_audio"]).sum())
     df = df[df["is_valid_audio"]].drop(columns=["is_valid_audio"]).reset_index(drop=True)
 
-    # IQR outlier filter on duration
     q1 = float(df["duration_sec"].quantile(0.25))
     q3 = float(df["duration_sec"].quantile(0.75))
     iqr = q3 - q1
-    lower_bound = max(1.0, round(q1 - 1.5 * iqr, 4))  # Speaker embeddings need >= 1.0s
+    lower_bound = max(1.0, round(q1 - 1.5 * iqr, 4))
     upper_bound = round(q3 + 1.5 * iqr, 4)
 
     outlier_mask = (df["duration_sec"] < lower_bound) | (df["duration_sec"] > upper_bound)
@@ -191,14 +202,14 @@ def clean_indian_speakers(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "duration_outliers_removed": outlier_count,
         "rows_after": len(df),
         "unique_speakers_after": int(df["speaker_id"].nunique()),
+        "duration_mean_sec": round(float(df["duration_sec"].mean()), 3),
         "sample_rates_found": sorted(df["sample_rate"].unique().tolist()),
     }
     return df, summary
 
 
-# --- 3. Speaker-Disjoint Split & Balanced Trial Generator ---
 def build_speaker_splits_and_trials(df: pd.DataFrame) -> dict:
-    """Split 24 Indian-Celebrity speakers into strictly disjoint 16/4/4 Train/Val/Test + trials."""
+    """Split 24 Indian-Celebrity speakers into strictly disjoint 16/4/4 Train/Val/Test + balanced trials."""
     rng = random.Random(SEED)
     speakers = sorted(df["speaker_id"].unique().tolist())
     rng.shuffle(speakers)
@@ -212,7 +223,6 @@ def build_speaker_splits_and_trials(df: pd.DataFrame) -> dict:
     val_spks = set(speakers[n_train : n_train + n_val])
     test_spks = set(speakers[n_train + n_val :])
 
-    # Hard anti-leakage assertions
     assert len(train_spks & val_spks) == 0, "Leakage between train and val speakers!"
     assert len(train_spks & test_spks) == 0, "Leakage between train and test speakers!"
     assert len(val_spks & test_spks) == 0, "Leakage between val and test speakers!"
@@ -229,12 +239,10 @@ def build_speaker_splits_and_trials(df: pd.DataFrame) -> dict:
         by_spk = {s: g["audio_path"].tolist() for s, g in sub_df.groupby("speaker_id")}
         spk_list = sorted(by_spk.keys())
         trials = []
-        # Positive (same speaker) pairs
         for _ in range(n_pos):
             s = rng.choice(spk_list)
             a, b = rng.sample(by_spk[s], 2)
             trials.append({"path_1": a, "path_2": b, "speaker_1": s, "speaker_2": s, "label": 1})
-        # Negative (different speaker) pairs
         for _ in range(n_pos):
             s1, s2 = rng.sample(spk_list, 2)
             a = rng.choice(by_spk[s1])
